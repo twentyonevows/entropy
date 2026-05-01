@@ -12,3 +12,11 @@ type GetLogset struct {
 	Count int              `json:"count"`
 	Logs  []map[string]any `json:"logs"`
 }
+
+type GetLogsetStats struct {
+	UUID           uuid.UUID        `json:"uuid"`
+	TotalCount     int              `json:"total_count"`
+	LevelCounts    map[string]int   `json:"level_counts"`
+	FirstTimestamp string           `json:"first_timestamp,omitempty"`
+	LastTimestamp  string           `json:"last_timestamp,omitempty"`
+}

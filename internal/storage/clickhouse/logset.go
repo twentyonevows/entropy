@@ -62,3 +62,74 @@ func (s *LogsetStorage) Insert(ctx context.Context, logsetID uuid.UUID, logs []m
 
 	return nil
 }
+
+type Stats struct {
+	TotalCount   int            `json:"total_count"`
+	LevelCounts  map[string]int `json:"level_counts"`
+	FirstTimestamp string       `json:"first_timestamp,omitempty"`
+	LastTimestamp  string       `json:"last_timestamp,omitempty"`
+}
+
+func (s *LogsetStorage) GetStats(ctx context.Context, logsetID uuid.UUID) (*Stats, error) {
+	// Get total count
+	var totalCount int
+	err := s.ch.QueryRow(ctx, "SELECT count() FROM logs WHERE logset_id = $1", logsetID).Scan(&totalCount)
+	if err != nil {
+		return nil, fmt.Errorf("query count: %w", err)
+	}
+
+	if totalCount == 0 {
+		return &Stats{
+			TotalCount:  0,
+			LevelCounts: make(map[string]int),
+		}, nil
+	}
+
+	// Get level counts (assuming logs have a 'level' field)
+	levelRows, err := s.ch.Query(ctx, `
+		SELECT 
+			JSONExtractString(raw, 'level') as level,
+			count() as cnt
+		FROM logs 
+		WHERE logset_id = $1 
+		GROUP BY level
+		ORDER BY cnt DESC
+	`, logsetID)
+	if err != nil {
+		return nil, fmt.Errorf("query level counts: %w", err)
+	}
+	defer levelRows.Close() //nolint:errcheck
+
+	levelCounts := make(map[string]int)
+	for levelRows.Next() {
+		var level string
+		var cnt int
+		if err := levelRows.Scan(&level, &cnt); err != nil {
+			return nil, fmt.Errorf("scan level row: %w", err)
+		}
+		if level == "" {
+			level = "unknown"
+		}
+		levelCounts[level] = cnt
+	}
+
+	// Get time range (assuming logs have a 'timestamp' field)
+	var firstTimestamp, lastTimestamp string
+	err = s.ch.QueryRow(ctx, `
+		SELECT 
+			min(JSONExtractString(raw, 'timestamp')),
+			max(JSONExtractString(raw, 'timestamp'))
+		FROM logs 
+		WHERE logset_id = $1
+	`, logsetID).Scan(&firstTimestamp, &lastTimestamp)
+	if err != nil {
+		return nil, fmt.Errorf("query time range: %w", err)
+	}
+
+	return &Stats{
+		TotalCount:     totalCount,
+		LevelCounts:    levelCounts,
+		FirstTimestamp: firstTimestamp,
+		LastTimestamp:  lastTimestamp,
+	}, nil
+}

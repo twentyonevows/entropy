@@ -1,0 +1,186 @@
+diff --git a/internal/service/logset/logset.go b/internal/service/logset/logset.go
+index 6337e1d..a6b79f6 100644
+--- a/internal/service/logset/logset.go
++++ b/internal/service/logset/logset.go
+@@ -9,9 +9,17 @@ import (
+ 
+ //go:generate mockgen -source=logset.go -destination=mock/mock_logset.go -package=mock
+ 
++type Stats struct {
++	TotalCount     int            `json:"total_count"`
++	LevelCounts    map[string]int `json:"level_counts"`
++	FirstTimestamp string         `json:"first_timestamp,omitempty"`
++	LastTimestamp  string         `json:"last_timestamp,omitempty"`
++}
++
+ type Storage interface {
+ 	Get(ctx context.Context, logsetID uuid.UUID) ([]map[string]any, error)
+ 	Insert(ctx context.Context, logsetID uuid.UUID, logs []map[string]any) error
++	GetStats(ctx context.Context, logsetID uuid.UUID) (*Stats, error)
+ }
+ 
+ type Service struct {
+@@ -40,3 +48,12 @@ func (s *Service) Ingest(ctx context.Context, logs []map[string]any) (uuid.UUID,
+ 
+ 	return logsetID, nil
+ }
++
++func (s *Service) GetStats(ctx context.Context, logsetID uuid.UUID) (*Stats, error) {
++	stats, err := s.storage.GetStats(ctx, logsetID)
++	if err != nil {
++		return nil, fmt.Errorf("get stats: %w", err)
++	}
++
++	return stats, nil
++}
+diff --git a/internal/storage/clickhouse/logset.go b/internal/storage/clickhouse/logset.go
+index a9e5f9f..eaf4084 100644
+--- a/internal/storage/clickhouse/logset.go
++++ b/internal/storage/clickhouse/logset.go
+@@ -62,3 +62,74 @@ func (s *LogsetStorage) Insert(ctx context.Context, logsetID uuid.UUID, logs []m
+ 
+ 	return nil
+ }
++
++type Stats struct {
++	TotalCount   int            `json:"total_count"`
++	LevelCounts  map[string]int `json:"level_counts"`
++	FirstTimestamp string       `json:"first_timestamp,omitempty"`
++	LastTimestamp  string       `json:"last_timestamp,omitempty"`
++}
++
++func (s *LogsetStorage) GetStats(ctx context.Context, logsetID uuid.UUID) (*Stats, error) {
++	// Get total count
++	var totalCount int
++	err := s.ch.QueryRow(ctx, "SELECT count() FROM logs WHERE logset_id = $1", logsetID).Scan(&totalCount)
++	if err != nil {
++		return nil, fmt.Errorf("query count: %w", err)
++	}
++
++	if totalCount == 0 {
++		return &Stats{
++			TotalCount:  0,
++			LevelCounts: make(map[string]int),
++		}, nil
++	}
++
++	// Get level counts (assuming logs have a 'level' field)
++	levelRows, err := s.ch.Query(ctx, `
++		SELECT 
++			JSONExtractString(raw, 'level') as level,
++			count() as cnt
++		FROM logs 
++		WHERE logset_id = $1 
++		GROUP BY level
++		ORDER BY cnt DESC
++	`, logsetID)
++	if err != nil {
++		return nil, fmt.Errorf("query level counts: %w", err)
++	}
++	defer levelRows.Close() //nolint:errcheck
++
++	levelCounts := make(map[string]int)
++	for levelRows.Next() {
++		var level string
++		var cnt int
++		if err := levelRows.Scan(&level, &cnt); err != nil {
++			return nil, fmt.Errorf("scan level row: %w", err)
++		}
++		if level == "" {
++			level = "unknown"
++		}
++		levelCounts[level] = cnt
++	}
++
++	// Get time range (assuming logs have a 'timestamp' field)
++	var firstTimestamp, lastTimestamp string
++	err = s.ch.QueryRow(ctx, `
++		SELECT 
++			min(JSONExtractString(raw, 'timestamp')),
++			max(JSONExtractString(raw, 'timestamp'))
++		FROM logs 
++		WHERE logset_id = $1
++	`, logsetID).Scan(&firstTimestamp, &lastTimestamp)
++	if err != nil {
++		return nil, fmt.Errorf("query time range: %w", err)
++	}
++
++	return &Stats{
++		TotalCount:     totalCount,
++		LevelCounts:    levelCounts,
++		FirstTimestamp: firstTimestamp,
++		LastTimestamp:  lastTimestamp,
++	}, nil
++}
+diff --git a/internal/transport/http/v1/logsets.go b/internal/transport/http/v1/logsets.go
+index b139b13..2337303 100644
+--- a/internal/transport/http/v1/logsets.go
++++ b/internal/transport/http/v1/logsets.go
+@@ -84,3 +84,24 @@ func (r *Router) createLogset(c echo.Context) error {
+ 		Count:    len(logs),
+ 	})
+ }
++
++func (r *Router) getLogsetStats(c echo.Context) error {
++	id, err := uuid.Parse(c.Param("uuid"))
++	if err != nil {
++		return apiresponse.Error(c, http.StatusBadRequest, apierror.CodeInvalidRequest, "invalid uuid", "Provide a valid UUID")
++	}
++
++	stats, err := r.logsetService.GetStats(c.Request().Context(), id)
++	if err != nil {
++		slog.Error("failed to get logset stats", sl.Err(err))
++		return apiresponse.Error(c, http.StatusInternalServerError, apierror.CodeInternal, "failed to get logset stats", "")
++	}
++
++	return apiresponse.Resource(c, http.StatusOK, response.GetLogsetStats{
++		UUID:           id,
++		TotalCount:     stats.TotalCount,
++		LevelCounts:    stats.LevelCounts,
++		FirstTimestamp: stats.FirstTimestamp,
++		LastTimestamp:  stats.LastTimestamp,
++	})
++}
+diff --git a/internal/transport/http/v1/response/logset.go b/internal/transport/http/v1/response/logset.go
+index 88892c1..457a3c0 100644
+--- a/internal/transport/http/v1/response/logset.go
++++ b/internal/transport/http/v1/response/logset.go
+@@ -12,3 +12,11 @@ type GetLogset struct {
+ 	Count int              `json:"count"`
+ 	Logs  []map[string]any `json:"logs"`
+ }
++
++type GetLogsetStats struct {
++	UUID           uuid.UUID        `json:"uuid"`
++	TotalCount     int              `json:"total_count"`
++	LevelCounts    map[string]int   `json:"level_counts"`
++	FirstTimestamp string           `json:"first_timestamp,omitempty"`
++	LastTimestamp  string           `json:"last_timestamp,omitempty"`
++}
+diff --git a/internal/transport/http/v1/router.go b/internal/transport/http/v1/router.go
+index 00aca4a..1ef9ee4 100644
+--- a/internal/transport/http/v1/router.go
++++ b/internal/transport/http/v1/router.go
+@@ -5,6 +5,8 @@ package v1
+ import (
+ 	"context"
+ 
++	"entropy/internal/service/logset"
++
+ 	"github.com/google/uuid"
+ 	"github.com/labstack/echo/v4"
+ )
+@@ -12,6 +14,7 @@ import (
+ type LogsetService interface {
+ 	Get(ctx context.Context, logsetID uuid.UUID) ([]map[string]any, error)
+ 	Ingest(ctx context.Context, logs []map[string]any) (uuid.UUID, error)
++	GetStats(ctx context.Context, logsetID uuid.UUID) (*logset.Stats, error)
+ }
+ 
+ type Router struct {
+@@ -25,4 +28,5 @@ func NewRouter(logsetService LogsetService) *Router {
+ func (r *Router) Register(group *echo.Group) {
+ 	group.POST("/logsets", r.createLogset)
+ 	group.GET("/logsets/:uuid", r.getLogset)
++	group.GET("/logsets/:uuid/stats", r.getLogsetStats)
+ }

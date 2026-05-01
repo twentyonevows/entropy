@@ -84,3 +84,24 @@ func (r *Router) createLogset(c echo.Context) error {
 		Count:    len(logs),
 	})
 }
+
+func (r *Router) getLogsetStats(c echo.Context) error {
+	id, err := uuid.Parse(c.Param("uuid"))
+	if err != nil {
+		return apiresponse.Error(c, http.StatusBadRequest, apierror.CodeInvalidRequest, "invalid uuid", "Provide a valid UUID")
+	}
+
+	stats, err := r.logsetService.GetStats(c.Request().Context(), id)
+	if err != nil {
+		slog.Error("failed to get logset stats", sl.Err(err))
+		return apiresponse.Error(c, http.StatusInternalServerError, apierror.CodeInternal, "failed to get logset stats", "")
+	}
+
+	return apiresponse.Resource(c, http.StatusOK, response.GetLogsetStats{
+		UUID:           id,
+		TotalCount:     stats.TotalCount,
+		LevelCounts:    stats.LevelCounts,
+		FirstTimestamp: stats.FirstTimestamp,
+		LastTimestamp:  stats.LastTimestamp,
+	})
+}
